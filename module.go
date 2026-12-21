@@ -1,9 +1,13 @@
 package caddythrottlelistener
 
 import (
+	"fmt"
 	"math/rand"
 	"net"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -21,21 +25,23 @@ func init() {
 type Listener struct {
 	// Up is the maximum upload speed. If not set, there is no limit.
 	// The value is parsed using the `go-humanize` package and accepts
-	// both the SI and the IEC prefixes. Values without units are interepreted
+	// both the SI and the IEC prefixes. Values without units are interpreted
 	// as bytes.
 	Up string `json:"up,omitempty"`
 
-	// Down is the maximum upload speed. If not set, there is no limit.
+	// Down is the maximum download speed. If not set, there is no limit.
 	// The value is parsed using the `go-humanize` package and accepts
-	// both the SI and the IEC prefixes. Values without units are interepreted
+	// both the SI and the IEC prefixes. Values without units are interpreted
 	// as bytes.
 	Down string `json:"down,omitempty"`
 
-	// Latency adds a fixed delay to each read/write operation.
+	// Latency adds a fixed delay to the first read/write of each burst
+	// of traffic in a direction, rather than to every operation.
 	// Accepts duration strings like "10ms", "1s", "500us".
 	Latency caddy.Duration `json:"latency,omitempty"`
 
-	// Jitter adds random delay (0 to jitter value) to each read/write operation.
+	// Jitter adds random delay (0 to jitter value) on top of the latency,
+	// applied at the same points.
 	// Accepts duration strings like "5ms", "100ms", "1s".
 	Jitter caddy.Duration `json:"jitter,omitempty"`
 
@@ -72,6 +78,12 @@ func (l *Listener) Provision(caddy.Context) error {
 		}
 		l.down = bwlimit.Byte(d)
 	}
+	if l.Latency < 0 {
+		return fmt.Errorf("latency must not be negative: %v", time.Duration(l.Latency))
+	}
+	if l.Jitter < 0 {
+		return fmt.Errorf("jitter must not be negative: %v", time.Duration(l.Jitter))
+	}
 	l.latency = time.Duration(l.Latency)
 	l.jitter = time.Duration(l.Jitter)
 	return nil
@@ -106,34 +118,116 @@ func (cl *chaoticListener) Accept() (net.Conn, error) {
 		Conn:    conn,
 		latency: cl.latency,
 		jitter:  cl.jitter,
+		closed:  make(chan struct{}),
 	}, nil
 }
 
-// chaoticConn wraps a connection to inject latency and jitter
+// chaoticConn wraps a connection to inject latency and jitter. Injected
+// delays are interrupted by Close and respect the connection deadlines.
 type chaoticConn struct {
 	net.Conn
 	latency time.Duration
 	jitter  time.Duration
+
+	closed      chan struct{}
+	closeOnce   sync.Once
+	read, write direction
+}
+
+// burstGap is the idle time in one direction after which the next operation
+// is treated as the start of a new burst and is delayed again.
+const burstGap = 5 * time.Millisecond
+
+// direction tracks the deadline and last activity of one traffic direction.
+// Times are unix nanos; 0 means unset.
+type direction struct {
+	deadline atomic.Int64
+	lastOp   atomic.Int64
 }
 
 func (cc *chaoticConn) Read(b []byte) (int, error) {
-	cc.addDelay()
-	return cc.Conn.Read(b)
+	if err := cc.addDelay(&cc.read); err != nil {
+		return 0, err
+	}
+	n, err := cc.Conn.Read(b)
+	cc.read.lastOp.Store(time.Now().UnixNano())
+	return n, err
 }
 
 func (cc *chaoticConn) Write(b []byte) (int, error) {
-	cc.addDelay()
-	return cc.Conn.Write(b)
+	if err := cc.addDelay(&cc.write); err != nil {
+		return 0, err
+	}
+	n, err := cc.Conn.Write(b)
+	cc.write.lastOp.Store(time.Now().UnixNano())
+	return n, err
 }
 
-func (cc *chaoticConn) addDelay() {
+func (cc *chaoticConn) Close() error {
+	cc.closeOnce.Do(func() { close(cc.closed) })
+	return cc.Conn.Close()
+}
+
+func (cc *chaoticConn) SetDeadline(t time.Time) error {
+	cc.read.deadline.Store(deadlineNanos(t))
+	cc.write.deadline.Store(deadlineNanos(t))
+	return cc.Conn.SetDeadline(t)
+}
+
+func (cc *chaoticConn) SetReadDeadline(t time.Time) error {
+	cc.read.deadline.Store(deadlineNanos(t))
+	return cc.Conn.SetReadDeadline(t)
+}
+
+func (cc *chaoticConn) SetWriteDeadline(t time.Time) error {
+	cc.write.deadline.Store(deadlineNanos(t))
+	return cc.Conn.SetWriteDeadline(t)
+}
+
+func deadlineNanos(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+// addDelay sleeps for the latency plus jitter at the start of a burst,
+// returning early with an error if the connection is closed or the deadline
+// expires first. Operations that closely follow the previous one in the same
+// direction are part of the same burst and are not delayed.
+func (cc *chaoticConn) addDelay(d *direction) error {
+	if last := d.lastOp.Load(); last != 0 && time.Since(time.Unix(0, last)) < burstGap {
+		return nil
+	}
 	totalDelay := cc.latency
 	if cc.jitter > 0 {
-		jitterDelay := time.Duration(rand.Int63n(int64(cc.jitter)))
-		totalDelay += jitterDelay
+		totalDelay += time.Duration(rand.Int63n(int64(cc.jitter)))
 	}
-	if totalDelay > 0 {
-		time.Sleep(totalDelay)
+	if totalDelay <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(totalDelay)
+	defer timer.Stop()
+
+	var deadlineC <-chan time.Time
+	if dl := d.deadline.Load(); dl != 0 {
+		remaining := time.Until(time.Unix(0, dl))
+		if remaining <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		dt := time.NewTimer(remaining)
+		defer dt.Stop()
+		deadlineC = dt.C
+	}
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-deadlineC:
+		return os.ErrDeadlineExceeded
+	case <-cc.closed:
+		return net.ErrClosed
 	}
 }
 
