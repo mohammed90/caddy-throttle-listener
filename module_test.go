@@ -1,8 +1,10 @@
 package caddythrottlelistener
 
 import (
+	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -394,5 +396,37 @@ func TestThrottlingWithChaos(t *testing.T) {
 	// Should have some delay from chaos features
 	if duration < 5*time.Millisecond {
 		t.Errorf("expected some delay from chaos features, got %v", duration)
+	}
+}
+
+func TestProvisionRejectsNegativeDurations(t *testing.T) {
+	for _, l := range []Listener{{Latency: -1}, {Jitter: -1}} {
+		if err := l.Provision(caddy.Context{}); err == nil {
+			t.Errorf("expected error for %+v", l)
+		}
+	}
+}
+
+func TestDelayInterruptedByCloseAndDeadline(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	cc := &chaoticConn{Conn: c1, latency: 10 * time.Second, closed: make(chan struct{})}
+
+	cc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	start := time.Now()
+	if _, err := cc.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected deadline error, got %v", err)
+	}
+
+	cc.SetReadDeadline(time.Time{})
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cc.Close()
+	}()
+	if _, err := cc.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected closed error, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("delay was not interrupted")
 	}
 }
