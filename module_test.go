@@ -430,3 +430,21 @@ func TestDelayInterruptedByCloseAndDeadline(t *testing.T) {
 		t.Fatal("delay was not interrupted")
 	}
 }
+
+func TestLatencyAppliedOncePerBurst(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	cc := &chaoticConn{Conn: c1, latency: 100 * time.Millisecond, closed: make(chan struct{})}
+
+	go io.Copy(io.Discard, c2)
+	start := time.Now()
+	for i := 0; i < 10; i++ {
+		if _, err := cc.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := time.Since(start); d < 100*time.Millisecond || d > 500*time.Millisecond {
+		t.Fatalf("expected a single ~100ms delay for the burst, took %v", d)
+	}
+}

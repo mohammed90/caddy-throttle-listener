@@ -75,8 +75,8 @@ Add network latency and jitter to test application resilience:
 				up 512KB
 				
 				# Chaos engineering
-				latency 100ms    # Fixed delay per read/write
-				jitter 50ms      # Random delay (0-50ms) per operation
+				latency 100ms    # Fixed delay at the start of each burst of traffic
+				jitter 50ms      # Random delay (0-50ms) added to each burst
 			}
 		}
 	}

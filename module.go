@@ -35,11 +35,13 @@ type Listener struct {
 	// as bytes.
 	Down string `json:"down,omitempty"`
 
-	// Latency adds a fixed delay to each read/write operation.
+	// Latency adds a fixed delay to the first read/write of each burst
+	// of traffic in a direction, rather than to every operation.
 	// Accepts duration strings like "10ms", "1s", "500us".
 	Latency caddy.Duration `json:"latency,omitempty"`
 
-	// Jitter adds random delay (0 to jitter value) to each read/write operation.
+	// Jitter adds random delay (0 to jitter value) on top of the latency,
+	// applied at the same points.
 	// Accepts duration strings like "5ms", "100ms", "1s".
 	Jitter caddy.Duration `json:"jitter,omitempty"`
 
@@ -127,24 +129,38 @@ type chaoticConn struct {
 	latency time.Duration
 	jitter  time.Duration
 
-	closed    chan struct{}
-	closeOnce sync.Once
-	readDL    atomic.Int64 // unix nanos; 0 means no deadline
-	writeDL   atomic.Int64
+	closed      chan struct{}
+	closeOnce   sync.Once
+	read, write direction
+}
+
+// burstGap is the idle time in one direction after which the next operation
+// is treated as the start of a new burst and is delayed again.
+const burstGap = 5 * time.Millisecond
+
+// direction tracks the deadline and last activity of one traffic direction.
+// Times are unix nanos; 0 means unset.
+type direction struct {
+	deadline atomic.Int64
+	lastOp   atomic.Int64
 }
 
 func (cc *chaoticConn) Read(b []byte) (int, error) {
-	if err := cc.addDelay(&cc.readDL); err != nil {
+	if err := cc.addDelay(&cc.read); err != nil {
 		return 0, err
 	}
-	return cc.Conn.Read(b)
+	n, err := cc.Conn.Read(b)
+	cc.read.lastOp.Store(time.Now().UnixNano())
+	return n, err
 }
 
 func (cc *chaoticConn) Write(b []byte) (int, error) {
-	if err := cc.addDelay(&cc.writeDL); err != nil {
+	if err := cc.addDelay(&cc.write); err != nil {
 		return 0, err
 	}
-	return cc.Conn.Write(b)
+	n, err := cc.Conn.Write(b)
+	cc.write.lastOp.Store(time.Now().UnixNano())
+	return n, err
 }
 
 func (cc *chaoticConn) Close() error {
@@ -153,18 +169,18 @@ func (cc *chaoticConn) Close() error {
 }
 
 func (cc *chaoticConn) SetDeadline(t time.Time) error {
-	cc.readDL.Store(deadlineNanos(t))
-	cc.writeDL.Store(deadlineNanos(t))
+	cc.read.deadline.Store(deadlineNanos(t))
+	cc.write.deadline.Store(deadlineNanos(t))
 	return cc.Conn.SetDeadline(t)
 }
 
 func (cc *chaoticConn) SetReadDeadline(t time.Time) error {
-	cc.readDL.Store(deadlineNanos(t))
+	cc.read.deadline.Store(deadlineNanos(t))
 	return cc.Conn.SetReadDeadline(t)
 }
 
 func (cc *chaoticConn) SetWriteDeadline(t time.Time) error {
-	cc.writeDL.Store(deadlineNanos(t))
+	cc.write.deadline.Store(deadlineNanos(t))
 	return cc.Conn.SetWriteDeadline(t)
 }
 
@@ -175,9 +191,14 @@ func deadlineNanos(t time.Time) int64 {
 	return t.UnixNano()
 }
 
-// addDelay sleeps for the latency plus jitter, returning early with an error
-// if the connection is closed or the deadline expires first.
-func (cc *chaoticConn) addDelay(deadline *atomic.Int64) error {
+// addDelay sleeps for the latency plus jitter at the start of a burst,
+// returning early with an error if the connection is closed or the deadline
+// expires first. Operations that closely follow the previous one in the same
+// direction are part of the same burst and are not delayed.
+func (cc *chaoticConn) addDelay(d *direction) error {
+	if last := d.lastOp.Load(); last != 0 && time.Since(time.Unix(0, last)) < burstGap {
+		return nil
+	}
 	totalDelay := cc.latency
 	if cc.jitter > 0 {
 		totalDelay += time.Duration(rand.Int63n(int64(cc.jitter)))
@@ -190,7 +211,7 @@ func (cc *chaoticConn) addDelay(deadline *atomic.Int64) error {
 	defer timer.Stop()
 
 	var deadlineC <-chan time.Time
-	if dl := deadline.Load(); dl != 0 {
+	if dl := d.deadline.Load(); dl != 0 {
 		remaining := time.Until(time.Unix(0, dl))
 		if remaining <= 0 {
 			return os.ErrDeadlineExceeded
